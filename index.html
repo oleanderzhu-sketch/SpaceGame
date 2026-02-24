@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>星际先锋 - 本地版</title>
+    <!-- 引入 React 核心库与 Babel 解析器 -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- 引入 Tailwind CSS 用于 UI 样式 -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #020617; }
+        canvas { image-rendering: pixelated; display: block; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useCallback } = React;
+
+        // --- 本地资源路径配置 ---
+        // 【替换教程】：
+        // 1. 将你的图片放入 index.html 所在的文件夹
+        // 2. 将下方引号内的文件名改为你实际的文件名
+        const ASSETS = {
+            PLAYER: 'player.png',        // 主角飞机图片
+            ENEMY_BASIC: 'enemy1.png',   // 基础敌机图片
+            ENEMY_FAST: 'enemy2.png',    // 快速敌机图片
+            ENEMY_HEAVY: 'enemy3.png',   // 重型敌机图片
+            SHIELD: 'shield_p.png',      // 护盾道具
+            TRIPLE: 'triple_p.png',      // 三倍射击道具
+            BGM: 'bgm.mp3',              // 背景音乐
+            SFX_SHOOT: 'shoot.mp3',      // 射击音效
+            SFX_EXPLOSION: 'explosion.mp3', // 爆炸音效
+            SFX_POWERUP: 'powerup.mp3',  // 捡到道具音效
+            SFX_LEVELUP: 'levelup.mp3',  // 升级音效
+        };
+
+        const SETTINGS = {
+            PLAYER_SPEED: 5,
+            BULLET_SPEED: 10,
+            ENEMY_SPAWN_RATE: 0.02,
+            LEVEL_UP_SCORE: 1000,
+        };
+
+        const App = () => {
+            const [gameState, setGameState] = useState('START');
+            const [score, setScore] = useState(0);
+            const [lives, setLives] = useState(3);
+            const [assetsLoaded, setAssetsLoaded] = useState(false);
+            const [isMuted, setIsMuted] = useState(false);
+
+            const canvasRef = useRef(null);
+            const requestRef = useRef();
+            const images = useRef({});
+            const audio = useRef({ bgm: null, sfx: {} });
+
+            const engine = useRef({
+                player: { x: 0, y: 0, w: 60, h: 60, vx: 0, vy: 0, shield: false },
+                bullets: [], enemies: [], stars: [], keys: {}, frame: 0
+            });
+
+            // 初始化资源加载
+            useEffect(() => {
+                const loadAssets = async () => {
+                    const imgPromises = Object.entries(ASSETS)
+                        .filter(([k]) => !k.startsWith('SFX') && k !== 'BGM')
+                        .map(([key, src]) => {
+                            return new Promise((resolve) => {
+                                const img = new Image();
+                                img.src = src;
+                                img.onload = () => { images.current[key] = img; resolve(); };
+                                img.onerror = () => { 
+                                    // 如果找不到图片，控制台会报错，但游戏会用方块代替显示，不会崩溃
+                                    console.warn(`未找到资源文件: ${src}。请确保文件在正确目录下且文件名匹配。`); 
+                                    resolve(); 
+                                };
+                            });
+                        });
+
+                    // 初始化音频
+                    audio.current.bgm = new Audio(ASSETS.BGM);
+                    audio.current.bgm.loop = true;
+                    
+                    ['SFX_SHOOT', 'SFX_EXPLOSION', 'SFX_POWERUP', 'SFX_LEVELUP'].forEach(k => {
+                        audio.current.sfx[k] = new Audio(ASSETS[k]);
+                    });
+
+                    await Promise.all(imgPromises);
+                    setAssetsLoaded(true);
+                };
+                loadAssets();
+            }, []);
+
+            const playSFX = (key) => {
+                if (isMuted) return;
+                const s = audio.current.sfx[key];
+                if (s) { s.currentTime = 0; s.play().catch(() => {}); }
+            };
+
+            useEffect(() => {
+                const handleResize = () => {
+                    if (canvasRef.current) {
+                        canvasRef.current.width = window.innerWidth;
+                        canvasRef.current.height = window.innerHeight;
+                        engine.current.stars = Array.from({ length: 100 }, () => ({
+                            x: Math.random() * window.innerWidth,
+                            y: Math.random() * window.innerHeight,
+                            speed: Math.random() * 2 + 0.5
+                        }));
+                    }
+                };
+                window.addEventListener('resize', handleResize);
+                handleResize();
+                return () => window.removeEventListener('resize', handleResize);
+            }, []);
+
+            const update = useCallback(() => {
+                if (gameState !== 'PLAYING') return;
+                const cvs = canvasRef.current;
+                const ctx = cvs.getContext('2d');
+                const e = engine.current;
+                e.frame++;
+
+                ctx.fillStyle = '#020617';
+                ctx.fillRect(0, 0, cvs.width, cvs.height);
+
+                // 星空绘制
+                ctx.fillStyle = '#fff';
+                e.stars.forEach(s => {
+                    s.y += s.speed;
+                    if (s.y > cvs.height) s.y = 0;
+                    ctx.fillRect(s.x, s.y, 1, 1);
+                });
+
+                // 物理与控制
+                if (e.keys['a'] || e.keys['ArrowLeft']) e.player.vx = -SETTINGS.PLAYER_SPEED;
+                else if (e.keys['d'] || e.keys['ArrowRight']) e.player.vx = SETTINGS.PLAYER_SPEED;
+                else e.player.vx *= 0.9;
+                
+                if (e.keys['w'] || e.keys['ArrowUp']) e.player.vy = -SETTINGS.PLAYER_SPEED;
+                else if (e.keys['s'] || e.keys['ArrowDown']) e.player.vy = SETTINGS.PLAYER_SPEED;
+                else e.player.vy *= 0.9;
+
+                e.player.x = Math.max(30, Math.min(cvs.width - 30, e.player.x + e.player.vx));
+                e.player.y = Math.max(30, Math.min(cvs.height - 30, e.player.y + e.player.vy));
+
+                // 射击
+                if (e.keys[' '] && e.frame % 10 === 0) {
+                    playSFX('SFX_SHOOT');
+                    e.bullets.push({ x: e.player.x, y: e.player.y - 30 });
+                }
+
+                // 子弹渲染
+                ctx.fillStyle = '#60a5fa';
+                e.bullets = e.bullets.filter(b => {
+                    b.y -= SETTINGS.BULLET_SPEED;
+                    ctx.fillRect(b.x - 2, b.y, 4, 15);
+                    return b.y > -20;
+                });
+
+                // 敌人逻辑
+                if (Math.random() < SETTINGS.ENEMY_SPAWN_RATE) {
+                    e.enemies.push({ x: Math.random() * cvs.width, y: -50, type: 'ENEMY_BASIC', speed: 2 });
+                }
+
+                e.enemies = e.enemies.filter(en => {
+                    en.y += en.speed;
+                    const img = images.current[en.type];
+                    // 如果图片加载成功，则绘制图片
+                    if (img && img.complete && img.naturalWidth !== 0) {
+                        ctx.drawImage(img, en.x - 25, en.y - 25, 50, 50);
+                    } else {
+                        // 否则绘制红色方块作为占位符
+                        ctx.fillStyle = '#f87171';
+                        ctx.fillRect(en.x - 20, en.y - 20, 40, 40);
+                    }
+
+                    // 碰撞
+                    let hit = false;
+                    e.bullets.forEach((b, bi) => {
+                        if (Math.hypot(b.x - en.x, b.y - en.y) < 30) {
+                            hit = true;
+                            e.bullets.splice(bi, 1);
+                        }
+                    });
+
+                    if (hit) {
+                        playSFX('SFX_EXPLOSION');
+                        setScore(s => s + 100);
+                        return false;
+                    }
+
+                    if (Math.hypot(e.player.x - en.x, e.player.y - en.y) < 40) {
+                        setLives(l => {
+                            if (l <= 1) setGameState('GAMEOVER');
+                            return l - 1;
+                        });
+                        return false;
+                    }
+
+                    return en.y < cvs.height + 50;
+                });
+
+                // 绘制玩家
+                const pImg = images.current.PLAYER;
+                if (pImg && pImg.complete && pImg.naturalWidth !== 0) {
+                    ctx.drawImage(pImg, e.player.x - e.player.w/2, e.player.y - e.player.h/2, e.player.w, e.player.h);
+                } else {
+                    // 如果图片丢失，绘制一个白色三角形作为玩家
+                    ctx.fillStyle = '#fff';
+                    ctx.beginPath();
+                    ctx.moveTo(e.player.x, e.player.y - 25);
+                    ctx.lineTo(e.player.x - 20, e.player.y + 20);
+                    ctx.lineTo(e.player.x + 20, e.player.y + 20);
+                    ctx.fill();
+                }
+
+                requestRef.current = requestAnimationFrame(update);
+            }, [gameState, isMuted]);
+
+            useEffect(() => {
+                const down = (e) => engine.current.keys[e.key] = true;
+                const up = (e) => engine.current.keys[e.key] = false;
+                window.addEventListener('keydown', down);
+                window.addEventListener('keyup', up);
+                return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
+            }, []);
+
+            useEffect(() => {
+                if (gameState === 'PLAYING') requestRef.current = requestAnimationFrame(update);
+                else cancelAnimationFrame(requestRef.current);
+                return () => cancelAnimationFrame(requestRef.current);
+            }, [gameState, update]);
+
+            const start = () => {
+                setScore(0); setLives(3);
+                engine.current.enemies = []; engine.current.bullets = [];
+                engine.current.player.x = window.innerWidth / 2;
+                engine.current.player.y = window.innerHeight - 100;
+                if (audio.current.bgm) audio.current.bgm.play().catch(() => {});
+                setGameState('PLAYING');
+            };
+
+            if (!assetsLoaded) return <div className="h-screen flex items-center justify-center text-blue-400 font-mono">SYSTEM INITIALIZING...</div>;
+
+            return (
+                <div className="relative w-full h-screen">
+                    <canvas ref={canvasRef} />
+                    
+                    <div className="absolute top-4 left-4 p-4 bg-white/10 backdrop-blur-md rounded-xl border border-white/20">
+                        <div className="text-blue-400 text-xs uppercase tracking-widest font-bold">Score</div>
+                        <div className="text-2xl font-bold font-mono text-white">{score}</div>
+                        <div className="mt-2 text-red-500">{'❤️'.repeat(lives)}</div>
+                    </div>
+
+                    {gameState === 'START' && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm">
+                            <div className="text-center p-12 bg-white/5 border border-white/10 rounded-3xl shadow-2xl">
+                                <h1 className="text-6xl font-black mb-6 text-white tracking-tighter italic">星际先锋</h1>
+                                <p className="text-slate-400 mb-8 max-w-xs mx-auto">
+                                    请确保本地文件夹中有 player.png 和 enemy1.png 资源文件。<br/>
+                                    替换图片请修改 ASSETS 里的文件名。
+                                </p>
+                                <button onClick={start} className="px-12 py-4 bg-blue-600 hover:bg-blue-500 text-white rounded-full font-bold transition-all transform hover:scale-105">进入战斗</button>
+                            </div>
+                        </div>
+                    )}
+
+                    {gameState === 'GAMEOVER' && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-red-950/50 backdrop-blur-lg">
+                            <div className="text-center">
+                                <h2 className="text-7xl font-black text-red-500 mb-6 uppercase tracking-tighter">战机坠毁</h2>
+                                <button onClick={start} className="px-12 py-4 bg-white text-slate-950 rounded-full font-bold hover:bg-blue-400 hover:text-white transition-all">重新出击</button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
